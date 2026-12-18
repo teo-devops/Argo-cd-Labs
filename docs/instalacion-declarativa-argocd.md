@@ -21,11 +21,12 @@ partir de ahí todo llega por reconciliación desde Git.
 ├── bootstrap/
 │   ├── kustomization.yaml            # AppProjects + root-app (fase 3)
 │   └── root-app.yaml
-└── scripts/
-    ├── install.sh                    # el arranque, en cuatro fases (0-3)
-    ├── validar-coherencia.py
-    ├── render.sh
-    └── credenciales.sh
+├── scripts/
+│   ├── install.sh                    # el arranque, en cuatro fases (0-3)
+│   ├── validar-coherencia.py
+│   ├── render.sh
+│   └── credenciales.sh
+└── tests/                            # un test por regla del validador
 ```
 
 Dos reglas de colocación, y explican dónde va cada fichero nuevo:
@@ -136,6 +137,48 @@ Por eso `overlays/prod/argo-cd.yaml` es la única Application de este
 repo **sin finalizer**. Con esa quita, el mismo accidente deja los objetos de
 Argo CD huérfanos y funcionando: se recupera reponiendo el fichero, no
 reinstalando el clúster. Es el fallo seguro que se buscaba desde el principio.
+
+### Tres cerrojos, uno por camino de borrado
+
+La falta de finalizer evita la cascada, pero la root-app seguiría **podando**
+la Application. Por eso hay más piezas, y cada una tapa un camino distinto:
+
+| Camino | Qué lo tapa | Dónde |
+|---|---|---|
+| El chart deja de emitir un objeto del motor | `automated.prune: false` | `overlays/prod/argo-cd.yaml` |
+| La root-app poda la Application del motor | anotación `sync-options: Prune=false` | `overlays/prod/argo-cd.yaml` |
+| Alguien borra la root-app en cascada | anotación `sync-options: Delete=false` | `overlays/prod/argo-cd.yaml` |
+| Se borra la Application del motor | sin finalizer: no hay cascada | `overlays/prod/argo-cd.yaml` |
+| Se borra Argo CD entero (o el release Helm) | `crds.keep: true` + CRDs con `Prune=false,Delete=false` | `config/argo-cd/values.yaml` |
+
+El último es el que importa más: **borrar un CRD borra todos sus objetos**.
+Sin él, perder el motor sería perder también todas las Application y
+AppProject; con él, una reinstalación (`install.sh`) las encuentra donde
+estaban.
+
+Ninguno se puede quitar sin que `validar-coherencia.py` falle en el PR.
+
+### Recursos y endurecimiento del propio Argo CD
+
+`config/argo-cd/values.yaml` declara, y el validador exige:
+
+- **requests y limits** de CPU y memoria en controller, repo-server, server,
+  redis, applicationset y dex. Las cifras son un punto de partida estimado, no
+  una medición: se ajustan por PR cuando aparezcan OOMKilled o
+  `argocd_app_reconcile` crezca.
+- **`configs.params`** dimensionados para un clúster y decenas de
+  Applications: menos procesadores de estado y de operación en el controller,
+  un tope de forks de `kubectl`, y `reposerver.parallelism.limit: 2` para que N
+  renders simultáneos no tumben al repo-server por memoria. Los generadores SCM
+  y Pull Request del ApplicationSet controller, apagados mientras no haya
+  ningún ApplicationSet.
+- **`policy.default: ''`** (nadie sin rol ve nada) y **`exec.enabled: false`**
+  (sin terminal en los pods desde la UI: sería un `kubectl` sin PR). Los dos ya
+  eran así; ahora están escritos y comprobados, para que un cambio de default
+  del chart no los cambie en silencio.
+
+SSO sigue sin activarse, a propósito: ver [operar.md](operar.md), "Quién
+puede entrar".
 
 ---
 

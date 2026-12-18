@@ -15,7 +15,21 @@ metadata:
   name: argo-cd
   namespace: argocd
   annotations:
+    # Wave por kind: motor -2, AppProjects 0, Applications 1. El motor va
+    # primero porque es quien interpreta todo lo demás.
     argocd.argoproj.io/sync-wave: "-2"
+    # Segundo cerrojo, complementario a la falta de finalizer (abajo). Estas
+    # opciones las lee la root-app, que es la dueña de ESTE objeto:
+    #
+    #   Prune=false   si un render de overlays/prod deja de emitir este
+    #                 fichero, la root-app lo marca como sobrante pero NO lo
+    #                 borra. Sin esto, la poda llegaría a ejecutarse.
+    #   Delete=false  si alguien borra la root-app con cascada, esta
+    #                 Application se queda. Sin esto, se iría con ella.
+    #
+    # Con los dos, retirar el motor exige un `kubectl delete` explícito sobre
+    # este objeto: un acto humano, que es lo que se quiere.
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
   # SIN finalizer, y es deliberado —al contrario que el resto de Applications
   # de este repo.
   #
@@ -27,7 +41,13 @@ metadata:
   #
   # Sin finalizer, ese mismo accidente deja los objetos de Argo CD huérfanos y
   # funcionando, que es el fallo seguro que se busca: se recupera reponiendo el
-  # fichero, no reinstalando el clúster.
+  # fichero, no reinstalando el clúster. Y aun en el peor caso —alguien borra
+  # Argo CD entero— los CRDs llevan `crds.keep: true` en values.yaml: sin ellos
+  # el apiserver borraría con el CRD todas las Application y AppProject.
+  #
+  # Las tres piezas (sin finalizer, Prune/Delete=false, prune: false abajo) las
+  # comprueba `scripts/validar-coherencia.py`: un refactor que quite una falla
+  # en el PR.
 spec:
   project: platform
 

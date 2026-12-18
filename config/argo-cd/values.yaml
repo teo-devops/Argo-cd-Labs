@@ -24,12 +24,22 @@ fullnameOverride: argocd
 crds:
   install: true
   # No borrar los CRDs si alguna vez se desinstala el chart: si desaparecen, se
-  # pierden todas las Application y AppProject del clúster.
+  # pierden todas las Application y AppProject del clúster. Borrar un CRD
+  # borra en cascada TODOS sus objetos, y eso no tiene vuelta atrás desde Git
+  # sin reejecutar el bootstrap. `keep: true` pone `helm.sh/resource-policy:
+  # keep`, que protege del camino Helm; las anotaciones de abajo protegen del
+  # camino Argo CD.
   keep: true
   annotations:
     # ServerSideApply lo trae el chart por defecto: los CRDs de Argo CD superan
     # el límite de 262144 bytes de la anotación del apply clásico.
-    argocd.argoproj.io/sync-options: ServerSideApply=true,Prune=false
+    #
+    # Prune=false: si una versión del chart deja de emitir un CRD, la
+    #   Application del motor no lo poda (además de su `prune: false` global).
+    # Delete=false: si alguien borra la Application del motor con cascada, los
+    #   CRDs se quedan. Es la última red: aunque se vaya Argo CD, las
+    #   Application y AppProject sobreviven y una reinstalación las recoge.
+    argocd.argoproj.io/sync-options: ServerSideApply=true,Prune=false,Delete=false
     argocd.argoproj.io/sync-wave: "-2"
 
 global:
@@ -81,6 +91,14 @@ configs:
     # Avisa en la UI de recursos presentes en el clúster que nadie declara.
     application.resourceTrackingMethod: annotation
 
+    # Terminal en los pods desde la UI: APAGADA, y explícito aunque el chart ya
+    # la traiga a false. Un `exec` es un `kubectl` sin PR ni historial, que es
+    # exactamente lo que este modelo existe para eliminar; y con `admin` como
+    # cuenta compartida, cualquiera que la tenga tendría shell en cualquier
+    # workload. Se deja escrito para que un cambio de default del chart no la
+    # encienda en silencio; `validar-coherencia.py` lo comprueba.
+    exec.enabled: "false"
+
     # --- Cuentas de usuario (FASE 2) -----------------------------------------
     # Cuentas LOCALES: usuarios reales sin montar SSO. Es el escalón intermedio
     # entre "solo admin" y "SSO", y sirve perfectamente para 2-5
@@ -116,6 +134,35 @@ configs:
     # un bucle de redirecciones (ERR_TOO_MANY_REDIRECTS), que es el fallo
     # clásico al poner Argo CD detrás de un proxy.
     server.insecure: true
+
+    # --- Dimensionado para un clúster, una réplica y decenas de Applications --
+    # Los defaults de Argo CD están pensados para cientos de Applications y
+    # varios clústeres. Aquí sobran, y lo que cuestan no es CPU sino picos de
+    # MEMORIA que chocan con los limits de abajo: cada procesador concurrente
+    # puede tener un render entero en memoria.
+    #
+    # Si el controller empieza a ir atrasado (métrica
+    # `argocd_app_reconcile` con p95 creciente), se suben estos dos ANTES que
+    # los limits.
+    controller.status.processors: 10      # default 20
+    controller.operation.processors: 5    # default 10
+    # kubectl forks simultáneos del controller durante un sync. Cada uno es un
+    # proceso con su propia memoria; sin tope, un sync grande de varios
+    # workloads a la vez puede llevar al controller a OOMKilled a mitad.
+    controller.kubectl.parallelism.limit: 10   # default 20
+
+    # Renders simultáneos en el repo-server. Sin límite (default 0), N
+    # Applications refrescando a la vez son N `kustomize build`/`helm template`
+    # en paralelo, y el repo-server muere por memoria justo cuando más trabajo
+    # tiene. Con 2, la cola espera y nadie muere.
+    reposerver.parallelism.limit: 2
+
+    # El ApplicationSet controller está instalado y sin usar (ver más abajo).
+    # Mientras no se use, sus generadores SCM y Pull Request —los que hablan
+    # con la API de la forja usando un token— quedan apagados: es superficie
+    # que hoy no aporta nada. Activarlos es parte del PR que adopte el primer
+    # ApplicationSet.
+    applicationsetcontroller.enable.scm.providers: false
 
   # ==========================================================================
   # RBAC — pensado para crecer de "solo admin" a varios usuarios sin rehacerlo.
@@ -200,18 +247,63 @@ configs:
 # (cuántas Applications están Degraded), `argocd_app_reconcile` (si el
 # controller va sobrado o ahogado) y `argocd_git_request_duration_seconds`
 # (si el cuello de botella es la forja).
+#
+# --- Recursos ----------------------------------------------------------------
+# Todo componente declara requests Y limits (lo comprueba
+# validar-coherencia.py). Los porqués:
+#
+#   - requests: el scheduler reserva ese mínimo. Sin requests, el motor compite
+#     a ciegas por el nodo con los workloads que gestiona, y es el primero que
+#     conviene que sobreviva a una presión de memoria (de él depende arreglarla).
+#   - limits de memoria: un render patológico (un chart enorme, un kustomize
+#     recursivo) en el repo-server no puede comerse el nodo; muere el pod, no
+#     el nodo.
+#   - limits de CPU holgados a propósito: el throttling de CPU no mata pero
+#     hace que el controller vaya atrasado sin ningún error visible. Se pone un
+#     techo para acotar, no para ajustar.
+#
+# Las cifras son un PUNTO DE PARTIDA estimado para una réplica y decenas de
+# Applications, no una medición: no se han perfilado bajo carga. Ajustarlas es
+# un PR, y la señal para hacerlo son los OOMKilled (memoria) o
+# `argocd_app_reconcile` creciendo (CPU) — no la intuición.
 controller:
   replicas: 1
   metrics:
     enabled: true
+  # El que más memoria usa: cachea el estado de todo el clúster.
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 1536Mi
 
 redis-ha:
   enabled: false
+
+# Caché, no fuente de verdad: si se pierde, el controller la regenera.
+redis:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
 
 server:
   replicas: 1
   metrics:
     enabled: true
+  # API y UI. Ligero salvo que muchos usuarios abran árboles grandes a la vez.
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
 
   # --- Publicación de la UI --------------------------------------------------
   # http://argocd.192-168-1-100.nip.io — un host por servicio en `/`, como el
@@ -237,15 +329,41 @@ repoServer:
   replicas: 1
   metrics:
     enabled: true
+  # Clona y renderiza. Su pico de memoria es proporcional a
+  # `reposerver.parallelism.limit` (arriba) por el render más grande: si se
+  # sube uno, se revisa el otro.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
 
 # Generador de Applications a partir de plantillas. Se deja instalado aunque
 # hoy no se use ninguno: activarlo después obliga a un ciclo de reinstalación.
 applicationSet:
   enabled: true
+  # Sin ningún ApplicationSet que reconciliar, casi no consume. Se le ponen
+  # recursos igual: un componente sin limits es uno que nadie ha mirado.
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
 
 # Dex es el proveedor OIDC embebido. Necesario para el SSO.
 dex:
   enabled: true
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 128Mi
 
 # Sin `notifications`: retirado en la primera iteración. El chart lo trae
 # activado por defecto, así que hay que apagarlo explícitamente.

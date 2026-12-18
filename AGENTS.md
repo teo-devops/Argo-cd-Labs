@@ -49,14 +49,15 @@ de los workloads: declara qué existe, de qué repo se lee y dónde se escribe.
 - `overlays/prod/projects/<nombre>.yaml` — AppProject del workload (sync-wave 0).
 - `overlays/prod/apps/<nombre>.yaml` — Application del workload (sync-wave 1).
 - `config/argo-cd/values.yaml` — configuración de Argo CD, fuente única.
-- `overlays/prod/argo-cd.yaml` — Argo CD instalándose a sí mismo (sync-wave -2). **Sin finalizer, deliberadamente**: la root-app lleva `prune: true` y poda esta Application; con finalizer, un render que dejase de emitirla borraría en cascada todo Argo CD. El `prune: false` interno no protege de eso, porque no se poda el contenido, se borra el dueño.
+- `overlays/prod/argo-cd.yaml` — Argo CD instalándose a sí mismo (sync-wave -2). **Sin finalizer, deliberadamente**: la root-app lleva `prune: true`; con finalizer, un render que dejase de emitir esta Application borraría en cascada todo Argo CD. El `prune: false` interno no protege de eso, porque no se poda el contenido, se borra el dueño. Además lleva la anotación `sync-options: Prune=false,Delete=false`, para que la root-app ni la pode ni la borre en cascada, y los CRDs llevan `crds.keep: true` más `Prune=false,Delete=false`. Las cuatro piezas las exige el validador; no propongas quitar ninguna.
 - `bootstrap/` — `root-app.yaml` y el kustomization que la siembra junto a los AppProject (fase 3).
 - `scripts/install.sh` — el arranque, en cuatro fases (0 = credenciales). Único procedimiento imperativo.
 - `scripts/` — validación, render y credenciales. Ninguno aplica manifiestos al clúster.
 - `plantillas/` — los dos ficheros neutros de los que se parte para dar de alta un workload. **De aquí se copia, no de `overlays/prod/apps/wiki-demo.yaml`**, que es un ejemplo con vocabulario de dominio.
 - `scripts/alta-workload.py` — genera esos dos ficheros y los añade a sus `kustomization.yaml`. No habla con la API de la forja a propósito: crear el repo, el token y la credencial son decisiones de una persona. **No propongas ampliarlo para que lo haga.**
 - `docs/arquetipos.md` — qué rompe según el tipo de workload y cómo se resuelve.
-- `.github/workflows/validar.yml` — `validar` (bloqueante) y `render-diff` (informativo).
+- `.github/workflows/validar.yml` — `validar` (bloqueante: validador, `tests/`, render, `kubeconform -strict`, plantillas, laboratorio, sintaxis) y `render-diff` (informativo).
+- `tests/` — un test por regla de `validar-coherencia.py`, más uno que corre el validador sobre el árbol real. **Toda regla nueva lleva su test, que la rompe a propósito.**
 - `lab/` — **laboratorio en kind, no producción.** Espeja este repo en un Gitea local reescribiendo solo URLs y dominio, y ejecuta el `install.sh` real. Nada de `lab/` se referencia desde `overlays/prod/`, así que no puede llegar al clúster. **No mezcles su contenido con el plano de control**: si algo es de juguete, va en `lab/`.
 
 **Dos reglas de colocación. Respétalas al crear ficheros y corrige si el usuario las rompe:**
@@ -103,6 +104,17 @@ Política de sync diferenciada, y es deliberada:
 
 Versiones ancladas siempre, nunca rangos ni `stable`: chart 10.2.2 (Argo CD
 v3.4.6). Subir de versión es editar `targetRevision` en un PR.
+
+`targetRevision` de los workloads: `main` **solo** en repos de la misma
+organización que este (rama protegida); tag semver o SHA de 40 caracteres en
+repos de terceros (`alta-workload.py --revision`). Nunca `HEAD`, vacío, `*` ni
+otra rama. Lo hace cumplir `validar-coherencia.py`. No propongas fijar también
+los repos propios a tag: duplicaría cada release en un PR aquí que no revisa
+nada nuevo (ver `docs/aislamiento-multi-workload.md §5`).
+
+Recursos del motor: todo componente declara requests y limits en
+`values.yaml`, y el validador lo exige. `exec.enabled: false` y
+`policy.default: ''` están escritos y comprobados a propósito.
 
 ## Flujos operativos
 

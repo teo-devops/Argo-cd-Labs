@@ -267,7 +267,7 @@ reemplazar "    createSecret: true" \
     argocdServerAdminPassword: '${HASH_ARGOCD}'"
 echo "    admin / ${ARGOCD_PASS}"
 
-publicar() {   # <directorio> <repo> <mensaje>
+publicar() {   # <directorio> <repo> <mensaje> [tag]
   git -C "$1" init -q -b main
   git -C "$1" -c user.email=lab@lab.local -c user.name=Laboratorio add -A
   git -C "$1" -c user.email=lab@lab.local -c user.name=Laboratorio commit -q -m "$3"
@@ -284,6 +284,15 @@ publicar() {   # <directorio> <repo> <mensaje>
   # historial que preservar. En un repo de verdad esto no se hace.
   git -C "$1" push -q --force \
     "http://${GITEA_USER}:${GITEA_PASS}@localhost:3001/${GITEA_USER}/$2.git" main
+  # Si la Application fija un tag (`targetRevision: vX.Y.Z`), ese tag tiene que
+  # existir en el repo sembrado o el workload se queda en `ComparisonError:
+  # unable to resolve`. Se crea sobre el mismo commit que `main`: al
+  # laboratorio le da igual qué versión es, solo que la referencia resuelva.
+  if [[ -n "${4:-}" ]]; then
+    git -C "$1" tag -f "$4"
+    git -C "$1" push -q --force \
+      "http://${GITEA_USER}:${GITEA_PASS}@localhost:3001/${GITEA_USER}/$2.git" "refs/tags/$4"
+  fi
   kill "${pf}" 2>/dev/null || true
   wait "${pf}" 2>/dev/null || true
 }
@@ -312,16 +321,19 @@ for f in sorted(glob.glob(os.path.join(raiz, "overlays/prod/apps/*.yaml"))):
     # defecto; el laboratorio sigue sin conocer ningún workload de antemano.
     anotaciones = (doc.get("metadata") or {}).get("annotations") or {}
     arquetipo = anotaciones.get("argo-cd-labs.dev/arquetipo", "stateless")
+    # Qué revisión sigue. `main` no necesita nada; un tag hay que crearlo en
+    # el repo sembrado (ver publicar()).
+    revision = str(propias[0].get("targetRevision") or "main") if propias else "main"
     if url:
-        # <nombre>  <url original>  <repo en Gitea>  <arquetipo>
+        # <nombre>  <url original>  <repo en Gitea>  <arquetipo>  <revisión>
         print(doc["metadata"]["name"], url,
-              os.path.basename(url).removesuffix(".git"), arquetipo)
+              os.path.basename(url).removesuffix(".git"), arquetipo, revision)
 PY
 )
 [[ "${#WORKLOADS[@]}" -gt 0 ]] || { echo "ABORTADO: el plano de control no declara ningún workload." >&2; exit 1; }
 
 for w in "${WORKLOADS[@]}"; do
-  read -r nombre url repo arquetipo <<<"${w}"
+  read -r nombre url repo arquetipo revision <<<"${w}"
   echo "    ${nombre}  ->  ${repo}  (${arquetipo})"
   crear_repo "${repo}"
   # Se apunta su URL al Gitea del laboratorio, en el espejo entero: la usan
@@ -342,7 +354,7 @@ echo "    plano-control publicado"
 # al pod— se puedan probar aquí antes que allí.
 paso "Sembrando el repo de cada workload"
 for w in "${WORKLOADS[@]}"; do
-  read -r nombre url repo arquetipo <<<"${w}"
+  read -r nombre url repo arquetipo revision <<<"${w}"
   ORIGEN="${LAB}/workload/seeds/${arquetipo}"
   if [[ ! -d "${ORIGEN}" ]]; then
     echo "ABORTADO: el workload '${nombre}' declara el arquetipo '${arquetipo}'," >&2
@@ -357,7 +369,16 @@ for w in "${WORKLOADS[@]}"; do
   # los dos y el otro fallase sin decir por qué.
   find "${SEED}" -type f -name '*.yaml' -exec \
     sed -i "s|demo\.localhost|${nombre}.localhost|g" {} +
-  publicar "${SEED}" "${repo}" "Contenido de laboratorio v1 (${arquetipo})"
+  # Un SHA fijado no se puede reproducir: el commit del espejo tiene otro hash.
+  # Se avisa en vez de fallar, porque el resto del laboratorio sigue sirviendo.
+  tag=""
+  if [[ "${revision}" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "    AVISO: ${nombre} fija el SHA ${revision}; en el laboratorio no existe" >&2
+    echo "           y su Application no resolverá. Usa un tag para probarlo aquí." >&2
+  elif [[ "${revision}" != "main" ]]; then
+    tag="${revision}"
+  fi
+  publicar "${SEED}" "${repo}" "Contenido de laboratorio v1 (${arquetipo})" "${tag}"
   rm -rf "${SEED}"
   echo "    ${repo} sembrado desde seeds/${arquetipo}"
 done
@@ -378,7 +399,7 @@ kubectl -n argocd delete secret argocd-initial-admin-secret --ignore-not-found >
 # se añade una por workload, que es lo que haría `credenciales.sh anadir`.
 paso "Credenciales de los repos de workload"
 for w in "${WORKLOADS[@]}"; do
-  read -r nombre url repo arquetipo <<<"${w}"
+  read -r nombre url repo arquetipo revision <<<"${w}"
   kubectl -n argocd create secret generic "repo-${repo}" \
     --from-literal=type=git \
     --from-literal=url="${GITEA_SVC}/${GITEA_USER}/${repo}.git" \
@@ -395,7 +416,7 @@ paso "Esperando a que la root-app despliegue el árbol"
 for _ in $(seq 1 40); do
   pendientes=0
   for w in "${WORKLOADS[@]}"; do
-    read -r nombre _ _ _ <<<"${w}"
+    read -r nombre _ _ _ _ <<<"${w}"
     [[ "$(kubectl -n argocd get application "${nombre}" \
             -o jsonpath='{.status.sync.status}/{.status.health.status}' 2>/dev/null || true)" \
        == "Synced/Healthy" ]] || pendientes=1
@@ -416,7 +437,7 @@ EOF
 
 # Un hostname por workload, y solo los arquetipos que publican algo por HTTP.
 for w in "${WORKLOADS[@]}"; do
-  read -r nombre url repo arquetipo <<<"${w}"
+  read -r nombre url repo arquetipo revision <<<"${w}"
   case "${arquetipo}" in
     stateless|stateful)
       printf '    %-9s http://%s.localhost:8088   (%s)\n' \
