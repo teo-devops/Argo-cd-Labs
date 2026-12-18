@@ -17,5 +17,5 @@ concurrency:
 
 jobs:
   baseline:
-    uses: teo-devops/.github/.github/workflows/baseline.yml@47dc5dbf2beb5576c3795311f2c881864b4bc1dc # main
+    uses: teo-devops/.github/.github/workflows/baseline.yml@98c328fbd9470f97ba4c7c7a4f35b9f513b01f15 # main
     secrets: inherit
