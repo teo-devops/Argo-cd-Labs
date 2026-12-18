@@ -326,6 +326,48 @@ semana de reconciliación por ella.
 la estabilización, un render que salga corto no debe llevarse por delante
 recursos vivos.
 
+### Reintentos
+
+Toda Application —workloads, motor y root-app— lleva `retry` con `backoff`.
+Sin él, un fallo transitorio (la forja tarda, un webhook de admisión aún no
+responde, un CRD recién creado) deja la Application en `SyncFailed` hasta el
+siguiente commit, que puede no llegar. Sin `backoff`, los reintentos martillean
+al apiserver justo cuando peor está. Los workloads usan 3 intentos, 30 s,
+factor 2, máximo 10 min.
+
+### Qué revisión se despliega (`targetRevision`)
+
+**Decisión:** `main` se mantiene para los repos **propios**; los repos de
+**terceros** van a una revisión **fija**. El validador lo hace cumplir.
+
+| Fuente | `targetRevision` permitido | Por qué |
+|---|---|---|
+| Repo de la misma organización que este (`main` protegida) | `main`, tag semver o SHA | `main` protegida = PR obligatorio. La CI del workload commitea ahí el tag de imagen, y ese commit es el registro de qué corre y desde cuándo |
+| Repo de otra organización | tag semver (`vX.Y.Z`) o SHA de 40 caracteres | Su `main` no lo protege nadie de aquí: seguirlo deja que un tercero despliegue en este clúster sin PR |
+| Chart de Helm | versión exacta `X.Y.Z` | Un rango hace que el mismo commit despliegue cosas distintas según el día |
+| Cualquiera | **nunca** `HEAD`, vacío, `*` ni otra rama | Una rama de feature no está protegida y es justo la referencia que alguien olvida apuntando a producción |
+
+"Propio" se deriva del `repoURL` de la root-app (mismo prefijo de
+organización), no se escribe a fuego: el laboratorio reescribe todas las URLs a
+su Gitea y sigue validando con la misma regla.
+
+**Por qué no fijar también los repos propios a tag/SHA.** Sería lo más
+estricto, pero duplica el paso de release: cada cambio del workload exigiría un
+segundo PR en este repo para mover el tag, y ese PR no aportaría revisión —el
+cambio ya se revisó en el repo del workload, con su rama protegida—. Además
+rompería el ciclo del laboratorio (editar en Gitea → verlo desplegado). La
+garantía que se busca —que nada llegue al clúster sin PR— ya la da la
+protección de rama; lo que no la da es seguir la rama de alguien que no
+controlamos, y eso es lo que se prohíbe.
+
+**El coste aceptado:** con `main`, revertir a "la versión de ayer" es un revert
+en el repo del workload, no un cambio de una línea aquí. Si un workload propio
+necesita congelarse (una auditoría, una ventana sin cambios), se fija a un tag
+con el mismo campo y el validador lo acepta.
+
+Al dar de alta: `alta-workload.py ... --revision v1.2.3`. Por defecto es
+`main`, y el script se niega si el repo no es de la organización.
+
 ---
 
 ## 6. Alta de un workload nuevo
@@ -360,15 +402,14 @@ lo aprueba plataforma; qué contiene el workload lo aprueba su equipo.
 2. **Leer el AppProject generado.** Define los límites de privilegio del
    workload; el script no decide nada por ti ahí.
 3. PR contra `main`. CI comprueba automáticamente:
-   - `scripts/validar-coherencia.py` — que los dos ficheros casan entre sí
-     (nombre, `project`, `repoURL` —también con `sources` múltiples—, namespace,
-     `CreateNamespace=true`, y que el `clusterResourceWhitelist` sea exactamente
-     `Namespace` y nada más), que no queda ningún marcador de plantilla sin
-     sustituir, que el arquetipo declarado existe, que ningún AppProject se
-     queda sin Application ni al revés, y que la versión del chart de Argo CD es
-     la misma en `install.sh` y en `argo-cd.yaml`. El error probable de un alta
-     es un nombre sin sustituir, y esto lo detecta **antes** del merge en lugar
-     de dejarlo en un `InvalidSpecError` en el clúster después.
+   - `scripts/validar-coherencia.py` — las reglas de la tabla de abajo. El
+     error probable de un alta es un nombre sin sustituir, y esto lo detecta
+     **antes** del merge en lugar de dejarlo en un `InvalidSpecError` en el
+     clúster después.
+   - `tests/` — cada regla, vista fallar sobre un árbol mínimo.
+   - `kubeconform -strict` — el esquema de lo renderizado. Una errata en un
+     campo (`syncPolicy.automatd`) renderiza sin queja y Argo CD la ignora en
+     silencio; esto la rechaza.
    - `render-diff` — qué objetos cambian de verdad en el apiserver.
 
 Al mergear, la root-app reconcilia y aparecen el AppProject y la Application
@@ -378,8 +419,37 @@ Se puede ejecutar la validación en local antes de abrir el PR:
 
 ```bash
 python3 scripts/validar-coherencia.py
+python3 -m unittest discover -s tests
 ./scripts/render.sh /tmp/render && less /tmp/render/01-plano-de-control.yaml
 ```
+
+#### Reglas de `validar-coherencia.py`
+
+Cada una con su test en `tests/test_validar_coherencia.py`, y cada mensaje de
+error dice qué cambiar.
+
+| Ámbito | Regla |
+|---|---|
+| Bootstrap | La versión del chart es la misma en `install.sh` y en `argo-cd.yaml` |
+| Bootstrap | `PLATFORM_REPO` de `install.sh` = `repoURL` de la root-app = fuente `$values` del motor |
+| Bootstrap | La root-app usa el proyecto de plataforma |
+| Ficheros | `metadata.name` = nombre del fichero (AppProject y Application) |
+| Ficheros | Todo fichero de `projects/` y `apps/` está en su `kustomization.yaml`, y todo lo listado existe |
+| Ficheros | `overlays/prod` agrega `argo-cd.yaml`, `projects` y `apps` |
+| Ficheros | Ningún marcador de `plantillas/` sin sustituir |
+| Proyectos | Ninguna Application de workload con `project: default` ni con el de plataforma |
+| Proyectos | `project` = nombre de la Application |
+| Proyectos | Ningún AppProject sin Application (alta a medias) ni Application sin AppProject |
+| Proyectos | Todo `repoURL` está en `sourceRepos`; un solo repo Git propio por workload |
+| Proyectos | El destino está en `destinations`, sin `*` en `namespace` ni en `server` |
+| Proyectos | `clusterResourceWhitelist` es exactamente `[Namespace]` |
+| Proyectos | `destination.server` es el clúster local; el arquetipo existe en `lab/workload/seeds/` |
+| Sync | `CreateNamespace=true` en workloads, y siempre junto a `managedNamespaceMetadata` |
+| Sync | `retry.limit` ≥ 1 con `backoff` completo (workloads, motor y root-app) |
+| Revisiones | `targetRevision` según §5: `main` solo en repos propios, tag/SHA en ajenos, chart a versión exacta; nunca `HEAD`, vacío, `*` ni otra rama |
+| Waves | Motor `-2`, `projects/` `0`, `apps/` `1`; ningún fichero con una wave que su kustomization pisa |
+| Motor | Sin finalizer, `automated.prune: false` y `Prune=false,Delete=false` en su anotación de sync |
+| Motor | `values.yaml`: `crds.keep: true` y CRDs con `Prune=false,Delete=false`; `policy.default: ''`; `exec.enabled: false`; requests y limits en controller, repo-server, server, redis, applicationset y dex |
 
 ### PR 2 — repo del workload
 

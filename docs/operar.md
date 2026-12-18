@@ -164,6 +164,11 @@ python3 scripts/alta-workload.py <nuevo> <url-del-repo>.git \
   --arquetipo stateless --grupo <org>/<equipo>
 ```
 
+Si el repo **no es de la organización** de este plano de control, añade
+`--revision v1.2.3` (un tag o un SHA): el script y el validador rechazan
+`main` en repos ajenos, porque esa rama no la protege nadie de aquí. Ver
+[aislamiento-multi-workload.md §5](aislamiento-multi-workload.md).
+
 Genera los dos ficheros desde `plantillas/`, los añade a su `kustomization.yaml`
 y ejecuta el validador. **Lee el AppProject que ha generado antes de abrir el
 PR**: define los límites de privilegio del workload, y que lo haya escrito un

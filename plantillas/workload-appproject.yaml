@@ -3,7 +3,7 @@
 #
 # Uso:  copiar a `overlays/prod/projects/<nombre>.yaml`, sustituir los cuatro
 #       marcadores y añadir el fichero a `overlays/prod/projects/kustomization.yaml`.
-#       O dejar que `./scripts/alta-workload.sh` lo haga.
+#       O dejar que `scripts/alta-workload.py` lo haga.
 #
 #   NOMBRE      nombre del workload = nombre del AppProject = nombre del
 #               namespace = nombre del fichero. Los cuatro iguales; lo verifica

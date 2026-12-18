@@ -3,11 +3,12 @@
 #
 # Uso:  copiar a `overlays/prod/apps/<nombre>.yaml`, sustituir los marcadores y
 #       añadir el fichero a `overlays/prod/apps/kustomization.yaml`.
-#       O dejar que `./scripts/alta-workload.sh` lo haga.
+#       O dejar que `scripts/alta-workload.py` lo haga.
 #
 #   NOMBRE      el mismo que en el AppProject y el namespace.
 #   REPO_URL    la misma URL exacta que en `sourceRepos` del AppProject.
 #   ARQUETIPO   stateless | batch | stateful    (ver docs/arquetipos.md)
+#   REVISION    main | vX.Y.Z | <SHA>            (ver `targetRevision`, abajo)
 #
 # Esta plantilla es NEUTRA. Los cuatro arquetipos comparten esta forma; lo que
 # cambia entre ellos vive casi todo en el repo del workload (anotaciones de
@@ -45,7 +46,18 @@ spec:
     #   2. mergear
     #   3. borrar el Secret de la URL vieja
     repoURL: 'REPO_URL'
-    targetRevision: main
+    # Qué revisión del repo se despliega. Solo hay tres valores válidos, y
+    # `validar-coherencia.py` rechaza cualquier otro:
+    #
+    #   main         "desplegar al mergear". SOLO para repos de la misma
+    #                organización que este, con `main` protegida (PR
+    #                obligatorio): ahí el commit es el registro de qué corre.
+    #   vX.Y.Z       tag semver. Obligatorio para repos de terceros, cuyo
+    #                `main` no protege nadie de aquí.
+    #   <SHA>        40 caracteres. Igual de fijo que un tag, menos legible.
+    #
+    # Nunca `HEAD`, `*` ni otra rama. Ver docs/aislamiento-multi-workload.md §5.
+    targetRevision: REVISION
     # Punto de entrada dentro del repo del workload. Es lo ÚNICO que este plano
     # de control le impone a un repo de workload.
     path: overlays/prod

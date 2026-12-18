@@ -7,6 +7,8 @@
       --arquetipo   stateless | batch | stateful   (por defecto: stateless)
       --descripcion una línea para el AppProject
       --grupo       grupo del proveedor de identidad que lo opera
+      --revision    targetRevision: `main` (por defecto, solo repos de la misma
+                    organización que este), un tag semver (vX.Y.Z) o un SHA
       --dry-run     escribe a stdout en vez de crear ficheros
 
 Lo que hace:
@@ -45,6 +47,14 @@ DIR_APPS = RAIZ / "overlays" / "prod" / "apps"
 
 ARQUETIPOS = ("stateless", "batch", "stateful")
 
+# Política de revisiones: la hace cumplir `validar-coherencia.py`, que es la
+# fuente de verdad (y explica el porqué). Aquí se adelanta solo para fallar
+# ANTES de escribir ficheros, con un mensaje que dice qué opción pasar.
+RAMA_PROTEGIDA = "main"
+RX_REVISION_FIJA = re.compile(
+    r"^(v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?|[0-9a-f]{40})$")
+ROOT_APP = RAIZ / "bootstrap" / "root-app.yaml"
+
 # El nombre es a la vez nombre de AppProject, de Application, de namespace y de
 # fichero. El más restrictivo de los cuatro es el namespace: RFC 1123.
 RX_NOMBRE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
@@ -66,6 +76,32 @@ def renderizar(plantilla: pathlib.Path, valores: dict[str, str]) -> str:
     for marcador, valor in valores.items():
         texto = texto.replace(marcador, valor)
     return texto
+
+
+def organizacion_de_plataforma() -> str:
+    """Prefijo `https://forja/org/` del repo de plataforma, leído de la root-app.
+
+    Sin PyYAML a propósito: este script no lo necesitaba y no se le añade una
+    dependencia por una línea. La root-app tiene un único `repoURL`.
+    """
+    m = re.search(r"^\s*repoURL:\s*['\"]?([^'\"\s]+)",
+                  ROOT_APP.read_text(encoding="utf-8"), re.MULTILINE)
+    return (m.group(1).rstrip("/").rsplit("/", 1)[0] + "/") if m else "\0"
+
+
+def comprobar_revision(revision: str, repo_url: str) -> None:
+    if RX_REVISION_FIJA.match(revision):
+        return
+    if revision != RAMA_PROTEGIDA:
+        sys.exit(f"--revision {revision!r} no vale. Usa {RAMA_PROTEGIDA!r}, un "
+                 f"tag semver (v1.2.3) o un SHA de 40 caracteres. Una rama que "
+                 f"no es {RAMA_PROTEGIDA!r} no está protegida, y HEAD o '*' "
+                 f"despliegan lo que haya sin PR.")
+    org = organizacion_de_plataforma()
+    if not repo_url.startswith(org):
+        sys.exit(f"{repo_url} no es de la organización de la plataforma "
+                 f"({org}). Su rama {RAMA_PROTEGIDA!r} no la protege nadie de "
+                 f"aquí: pasa --revision con un tag semver o un SHA.")
 
 
 def anadir_a_kustomization(kustomization: pathlib.Path, entrada: str) -> bool:
@@ -103,6 +139,8 @@ def main() -> int:
     p.add_argument("--arquetipo", choices=ARQUETIPOS, default="stateless")
     p.add_argument("--descripcion", default=None)
     p.add_argument("--grupo", default=None)
+    p.add_argument("--revision", default=RAMA_PROTEGIDA,
+                   help="targetRevision del repo del workload (main, vX.Y.Z o SHA)")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
 
@@ -114,6 +152,8 @@ def main() -> int:
         sys.exit(f"El repo debe terminar en '.git': {args.repo_url!r}. La "
                  f"credencial de Argo CD casa por URL EXACTA.")
 
+    comprobar_revision(args.revision, args.repo_url)
+
     destino_proyecto = DIR_PROYECTOS / f"{nombre}.yaml"
     destino_app = DIR_APPS / f"{nombre}.yaml"
     for d in (destino_proyecto, destino_app):
@@ -124,6 +164,7 @@ def main() -> int:
     valores = {
         "NOMBRE": nombre,
         "REPO_URL": args.repo_url,
+        "REVISION": args.revision,
         "ARQUETIPO": args.arquetipo,
         "DESCRIPCION": args.descripcion or f"{nombre}, confinado a su namespace homónimo.",
         "GRUPO": args.grupo or f"CAMBIAME/{nombre}",

@@ -70,6 +70,11 @@ No hay Image Updater ni Kargo, a propósito (ver README, "Estado del proyecto").
 **la CI del repo del workload**, que commitea la etiqueta nueva a su propio
 repositorio. El plano de control no se entera y no tiene por qué.
 
+Eso vale para repos **propios**, con `main` protegida. Un repo de terceros va a
+un tag o SHA fijo (`alta-workload.py --revision v1.2.3`), y el validador
+rechaza `main` en él: ver
+[aislamiento-multi-workload.md §5](aislamiento-multi-workload.md).
+
 Ese commit es el registro de qué versión corre y desde cuándo. Si acabas
 necesitando promoción entre entornos o rollback por versión, ahí es donde Kargo
 empieza a pagarse — no antes.

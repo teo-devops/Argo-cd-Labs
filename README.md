@@ -35,6 +35,7 @@ ellos está en [docs/arquetipos.md](docs/arquetipos.md).
 | `bootstrap/` | Lo que siembra el arranque: los AppProject y la `root-app` |
 | `plantillas/` | Los dos ficheros neutros de los que se parte para dar de alta un workload |
 | `scripts/` | `install.sh`, el alta de workloads y las herramientas de validación, render y credenciales |
+| `tests/` | Tests del validador: un caso por regla, más el árbol real |
 | `lab/` | **Laboratorio en kind.** Desechable, aislado, no llega a producción |
 | `docs/` | Documentación y flujos operativos |
 | `AGENTS.md` | Instrucciones para asistentes de IA que trabajen sobre este repo: el modelo, las decisiones tomadas y lo que **no** deben proponer |
@@ -175,11 +176,16 @@ Si la UI no carga, el diagnóstico paso a paso está en
 ## Comprobaciones antes de abrir un PR
 
 ```bash
-python3 scripts/validar-coherencia.py      # los dos ficheros del workload casan
+python3 scripts/validar-coherencia.py      # coherencia e invariantes del motor
+python3 -m unittest discover -s tests      # cada regla del validador, vista fallar
 ./scripts/render.sh /tmp/render            # qué objetos cambian de verdad
 ```
 
-Las dos las ejecuta CI en cada PR (`.github/workflows/validar.yml`). La segunda es la que
+Las tres las ejecuta CI en cada PR (`.github/workflows/validar.yml`), junto
+con `kubeconform -strict` sobre el render, que rechaza erratas en los campos de
+las Application y AppProject que Argo CD ignoraría en silencio. Qué comprueba
+el validador, regla a regla:
+[docs/aislamiento-multi-workload.md §6](docs/aislamiento-multi-workload.md). La última es la que
 sustituye al antiguo ritual de "primer sync manual y reviso el diff en la UI
 durante una semana": el PR enseña Kustomize y una versión de chart, no los
 objetos que acaban en el apiserver, y esa revisión se hace mejor **antes** del
@@ -227,6 +233,11 @@ Fuera del alcance de este repo, **a propósito y con motivo**:
 | **Multi-clúster** | `validar-coherencia.py` afirma hoy un solo `destination.server`. Un segundo entorno sería `overlays/staging/`, que la estructura ya admite |
 | **Backup y restauración** | Lo lleva Velero, a nivel de clúster |
 | **Alta disponibilidad, source hydrator** | No han hecho falta |
+
+Revisiones de los workloads: `main` para repos propios (rama protegida),
+tag semver o SHA para repos de terceros, nunca `HEAD`, `*` ni otra rama. El
+porqué y el coste aceptado, en
+[docs/aislamiento-multi-workload.md §5](docs/aislamiento-multi-workload.md).
 
 Versiones ancladas: chart `argo-cd` **10.2.2** (Argo CD **v3.4.6**). El chart va
 por detrás de las releases de upstream; se sigue su `appVersion` y no se fuerza

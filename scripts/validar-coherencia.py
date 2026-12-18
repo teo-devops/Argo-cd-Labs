@@ -9,12 +9,25 @@ después del merge, con el workload ya dado de alta y sin desplegar.
 
 Esto lo detecta en el PR, que es donde cuesta un minuto arreglarlo.
 
+Con el tiempo ha crecido más allá de "los dos ficheros casan": también vigila
+las invariantes del motor (sin finalizer, sin poda, waves), la política de
+revisiones (`targetRevision`) y el endurecimiento mínimo de `values.yaml`. La
+lista completa de reglas está en `docs/aislamiento-multi-workload.md §6`
+("Reglas de validar-coherencia.py"), el porqué de cada una en su docstring o
+comentario, y cada regla tiene su test en
+`tests/test_validar_coherencia.py`.
+
     Uso:  python3 scripts/validar-coherencia.py
     Sale con código 1 si hay alguna incoherencia.
+
+    VALIDAR_COHERENCIA_RAIZ=<dir>  valida otro árbol con la misma forma. Lo
+    usan los tests para ejercitar cada regla sobre un fixture mínimo sin tocar
+    el repo real.
 """
 
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import sys
@@ -24,13 +37,55 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("Falta PyYAML:  pip install pyyaml")
 
-RAIZ = pathlib.Path(__file__).resolve().parent.parent
+RAIZ = pathlib.Path(
+    os.environ.get("VALIDAR_COHERENCIA_RAIZ")
+    or pathlib.Path(__file__).resolve().parent.parent
+).resolve()
 DIR_PROYECTOS = RAIZ / "overlays" / "prod" / "projects"
 DIR_APPS = RAIZ / "overlays" / "prod" / "apps"
 DIR_SEEDS = RAIZ / "lab" / "workload" / "seeds"
 INSTALL_SH = RAIZ / "scripts" / "install.sh"
 APP_MOTOR = RAIZ / "overlays" / "prod" / "argo-cd.yaml"
+ROOT_APP = RAIZ / "bootstrap" / "root-app.yaml"
+VALORES_MOTOR = RAIZ / "config" / "argo-cd" / "values.yaml"
 SERVIDOR_ESPERADO = "https://kubernetes.default.svc"
+
+# Wave por kind. Es lo que ordena el arranque: el motor antes que las
+# fronteras, y las fronteras antes que lo que confinan. Una Application cuyo
+# AppProject aún no existe queda en error permanente; un AppProject antes que
+# el motor que lo interpreta no tiene sentido.
+WAVE_MOTOR = "-2"
+WAVE_PROYECTOS = "0"
+WAVE_APPS = "1"
+
+# Componentes del motor que deben declarar requests y limits. Sin requests el
+# scheduler no reserva nada y el controller compite a ciegas con los workloads
+# que gestiona; sin limits, un render patológico en el repo-server (un chart
+# enorme, un kustomize recursivo) puede comerse la memoria del nodo.
+COMPONENTES_CON_RECURSOS = ("controller", "repoServer", "server", "redis",
+                            "applicationSet", "dex")
+
+# --- Política de revisiones (targetRevision) -------------------------------
+# La decisión y su porqué están en docs/aislamiento-multi-workload.md §5. En
+# corto:
+#
+#   - Repos PROPIOS (misma organización que el repo de plataforma): `main` o
+#     una revisión fija. `main` es aceptable porque esa rama está protegida
+#     —PR obligatorio— y la CI del workload commitea ahí su tag de imagen: es
+#     "desplegar al mergear", y el commit es el registro.
+#   - Repos AJENOS: solo revisión fija (tag semver o SHA completo). Su `main`
+#     no lo protege nadie de esta organización, y seguirlo es dejar que un
+#     tercero despliegue en este clúster sin PR.
+#   - Charts: versión exacta. Un rango (`^1.2`, `1.*`) hace que el mismo commit
+#     de este repo despliegue cosas distintas según el día.
+#
+# Nunca `HEAD`, nunca vacío (Argo CD lo interpreta como HEAD), nunca `*`, y
+# nunca otra rama: una rama de feature no está protegida y es exactamente el
+# tipo de referencia que alguien olvida apuntando a producción.
+RAMA_PROTEGIDA = "main"
+RX_TAG_SEMVER = re.compile(r"^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+RX_SHA = re.compile(r"^[0-9a-f]{40}$")
+RX_VERSION_CHART = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
 
 # Los arquetipos válidos NO se listan aquí: son los que el laboratorio sabe
 # sembrar. Derivarlos del directorio evita que la lista y las semillas
@@ -44,7 +99,7 @@ ARQUETIPOS = frozenset(
 # medias: el fichero es sintácticamente válido y Argo CD crearía un AppProject
 # llamado literalmente NOMBRE.
 MARCADORES = ("NOMBRE", "REPO_URL", "DESCRIPCION", "GRUPO", "ARQUETIPO",
-              "CAMBIAME")
+              "REVISION", "CAMBIAME")
 
 # Proyectos que no describen un workload y por tanto no tienen Application
 # homónima en overlays/prod/apps.
@@ -166,11 +221,304 @@ def comprobar_repo_de_plataforma() -> None:
               f"bootstrap crearía la credencial de un repo distinto del que "
               f"lee la root-app.")
 
+    # La fuente `$values` del motor tiene que ser ESTE repo. Si apuntase a
+    # otro, Argo CD se reinstalaría con unos valores que nadie revisa en este
+    # PR, y el bootstrap (que lee config/argo-cd/values.yaml en local) y el
+    # régimen estacionario dejarían de ver el mismo fichero.
+    fuentes = (cargar(APP_MOTOR).get("spec") or {}).get("sources") or []
+    for f in fuentes:
+        if isinstance(f, dict) and f.get("ref") == "values" \
+                and f.get("repoURL") != url_root:
+            error(f"{APP_MOTOR.relative_to(RAIZ)}: la fuente `ref: values` lee "
+                  f"{f.get('repoURL')!r}, pero el repo de plataforma es "
+                  f"{url_root!r}. Ponle el mismo repoURL que la root-app.")
+
+
+# ---------------------------------------------------------------------------
+# Política de revisiones
+# ---------------------------------------------------------------------------
+
+def repo_de_plataforma() -> "str | None":
+    """repoURL de la root-app: el repo que define qué es "propio"."""
+    if not ROOT_APP.is_file():
+        return None
+    return ((cargar(ROOT_APP).get("spec") or {}).get("source") or {}).get("repoURL")
+
+
+def organizacion(url: "str | None") -> str:
+    """Prefijo de organización/grupo de una URL de repo, con `/` final.
+
+    `https://forja/org/repo.git` -> `https://forja/org/`. Con grupos anidados
+    (GitLab) es el grupo padre inmediato, que es el que comparte la protección
+    de rama. Se deriva de la root-app y no se escribe a fuego para que el
+    laboratorio, que reescribe todas las URLs a su Gitea, siga validando con
+    la misma regla.
+    """
+    if not url:
+        return "\0"  # no casa con nada: sin root-app no hay repos "propios"
+    return url.rstrip("/").rsplit("/", 1)[0] + "/"
+
+
+def problema_de_revision(fuente: dict, org_plataforma: str) -> "str | None":
+    """Devuelve por qué `targetRevision` de esta fuente incumple la política.
+
+    `None` si la cumple. La política está explicada junto a RAMA_PROTEGIDA,
+    arriba, y en docs/aislamiento-multi-workload.md §5.
+    """
+    rev = fuente.get("targetRevision")
+    texto = "" if rev is None else str(rev).strip()
+    repo = fuente.get("repoURL") or ""
+
+    if fuente.get("chart"):
+        if RX_VERSION_CHART.match(texto):
+            return None
+        return (f"el chart {fuente.get('chart')!r} tiene targetRevision "
+                f"{rev!r}. Un chart va a versión exacta X.Y.Z: con un rango o "
+                f"un comodín, el mismo commit desplegaría cosas distintas según "
+                f"el día y una release nueva se aplicaría sin PR.")
+
+    if texto in ("", "HEAD") or "*" in texto:
+        return (f"targetRevision {rev!r} sigue lo que haya en la rama por "
+                f"defecto de {repo}, sin PR ni registro. Usa "
+                f"{RAMA_PROTEGIDA!r} (solo repos propios) o un tag semver/SHA.")
+    if RX_TAG_SEMVER.match(texto) or RX_SHA.match(texto):
+        return None
+    if texto == RAMA_PROTEGIDA:
+        if repo.startswith(org_plataforma):
+            return None
+        return (f"{repo} no es de la organización de la plataforma "
+                f"({org_plataforma}) y su rama {RAMA_PROTEGIDA!r} no la protege "
+                f"nadie de aquí: seguirla deja que un tercero despliegue sin PR. "
+                f"Fija un tag semver (vX.Y.Z) o un SHA de 40 caracteres "
+                f"(alta-workload.py --revision).")
+    return (f"targetRevision {rev!r} no está permitido. Solo "
+            f"{RAMA_PROTEGIDA!r} (rama protegida, repos propios), un tag "
+            f"semver (vX.Y.Z) o un SHA completo. Una rama de feature no está "
+            f"protegida y es justo la referencia que alguien olvida apuntando "
+            f"a producción.")
+
+
+def comprobar_revisiones(rel: str, spec: dict, org_plataforma: str) -> None:
+    for fuente in fuentes_de(spec):
+        motivo = problema_de_revision(fuente, org_plataforma)
+        if motivo:
+            error(f"{rel}: {motivo}")
+
+
+# ---------------------------------------------------------------------------
+# syncPolicy común a toda Application
+# ---------------------------------------------------------------------------
+
+def comprobar_retry(rel: str, spec: dict) -> None:
+    """Toda Application reintenta, y con backoff.
+
+    Sin `retry`, un fallo transitorio —la forja tarda, un webhook de admisión
+    aún no responde, un CRD recién creado— deja la Application en SyncFailed
+    hasta el siguiente cambio en Git, que puede no llegar nunca. Sin
+    `backoff`, los reintentos son inmediatos y martillean al apiserver y a la
+    forja justo cuando están peor.
+    """
+    retry = ((spec.get("syncPolicy") or {}).get("retry")) or {}
+    limite = retry.get("limit")
+    backoff = retry.get("backoff") or {}
+    if not isinstance(limite, int) or limite < 1:
+        error(f"{rel}: syncPolicy.retry.limit es {limite!r}; pon un entero >= 1 "
+              f"(los workloads usan 3). Sin reintentos, un fallo transitorio "
+              f"deja la Application en SyncFailed hasta el próximo commit.")
+    faltan = [k for k in ("duration", "factor", "maxDuration") if not backoff.get(k)]
+    if faltan:
+        error(f"{rel}: syncPolicy.retry.backoff sin {', '.join(faltan)}. Copia "
+              f"el bloque de plantillas/workload-application.yaml "
+              f"(30s, factor 2, máx 10m).")
+
+
+def comprobar_namespace_gestionado(rel: str, spec: dict, es_workload: bool) -> None:
+    """`CreateNamespace=true` y `managedNamespaceMetadata` van juntos.
+
+    `managedNamespaceMetadata` sin `CreateNamespace=true` Argo CD lo ignora en
+    silencio: parece que el namespace lleva etiquetas y no las lleva. Y en un
+    workload, `CreateNamespace=true` sin `managedNamespaceMetadata` crea un
+    namespace sin la etiqueta `managed-by`, que es como se distingue un
+    namespace que creó Argo CD de uno que alguien creó a mano.
+    """
+    politica = spec.get("syncPolicy") or {}
+    crea = "CreateNamespace=true" in (politica.get("syncOptions") or [])
+    meta = politica.get("managedNamespaceMetadata")
+    if meta and not crea:
+        error(f"{rel}: declara managedNamespaceMetadata sin CreateNamespace=true; "
+              f"Argo CD lo ignora en silencio. Añade CreateNamespace=true o "
+              f"quita el bloque.")
+    if es_workload and crea and not meta:
+        error(f"{rel}: CreateNamespace=true sin managedNamespaceMetadata. Añade "
+              f"`managedNamespaceMetadata.labels: {{app.kubernetes.io/managed-by: "
+              f"argocd}}` para que el namespace diga quién lo creó.")
+
+
+# ---------------------------------------------------------------------------
+# El motor, la root-app y el orden
+# ---------------------------------------------------------------------------
+
+def opciones_de_anotacion(meta: dict) -> set[str]:
+    texto = ((meta.get("annotations") or {}).get(
+        "argocd.argoproj.io/sync-options")) or ""
+    return {o.strip() for o in str(texto).split(",") if o.strip()}
+
+
+def comprobar_motor(org_plataforma: str) -> None:
+    """Las invariantes que impiden que un accidente desinstale Argo CD.
+
+    El razonamiento completo está en overlays/prod/argo-cd.yaml y en
+    docs/instalacion-declarativa-argocd.md §2. En corto, hay dos caminos por
+    los que el motor puede borrarse a sí mismo, y cada uno tiene su tapón:
+
+      - la root-app poda o borra en cascada la Application del motor:
+        sin finalizer (no hay cascada) y `Prune=false,Delete=false` en la
+        propia Application (la root-app ni la poda ni la borra);
+      - la Application del motor poda lo que su chart deja de emitir:
+        `automated.prune: false`.
+    """
+    rel = APP_MOTOR.relative_to(RAIZ)
+    doc = cargar(APP_MOTOR)
+    meta = doc.get("metadata") or {}
+    spec = doc.get("spec") or {}
+
+    if meta.get("finalizers"):
+        error(f"{rel}: el motor lleva finalizers {meta['finalizers']}. Quítalos: "
+              f"con `resources-finalizer`, que la root-app borre esta "
+              f"Application arrastraría en cascada TODO Argo CD.")
+    automated = (spec.get("syncPolicy") or {}).get("automated") or {}
+    if automated.get("prune") is not False:
+        error(f"{rel}: syncPolicy.automated.prune debe ser false (es "
+              f"{automated.get('prune')!r}). Podar el motor es un acto humano: "
+              f"un render corto del chart no puede borrar al reconciliador.")
+    faltan = {"Prune=false", "Delete=false"} - opciones_de_anotacion(meta)
+    if faltan:
+        error(f"{rel}: falta {', '.join(sorted(faltan))} en la anotación "
+              f"argocd.argoproj.io/sync-options. Es lo que impide que la "
+              f"root-app pode o borre esta Application si un render deja de "
+              f"emitirla.")
+    wave = str((meta.get("annotations") or {}).get("argocd.argoproj.io/sync-wave"))
+    if wave != WAVE_MOTOR:
+        error(f"{rel}: sync-wave {wave!r}; el motor va en {WAVE_MOTOR!r}, antes "
+              f"que los AppProject ({WAVE_PROYECTOS}) y las Applications "
+              f"({WAVE_APPS}).")
+    comprobar_revisiones(str(rel), spec, org_plataforma)
+    comprobar_retry(str(rel), spec)
+    comprobar_namespace_gestionado(str(rel), spec, es_workload=False)
+
+
+def comprobar_root_app(org_plataforma: str) -> None:
+    rel = ROOT_APP.relative_to(RAIZ)
+    spec = cargar(ROOT_APP).get("spec") or {}
+    if spec.get("project") not in PROYECTOS_DE_PLATAFORMA:
+        error(f"{rel}: project {spec.get('project')!r}; la root-app gestiona "
+              f"AppProjects y Applications y necesita el proyecto de plataforma "
+              f"{sorted(PROYECTOS_DE_PLATAFORMA)}.")
+    comprobar_revisiones(str(rel), spec, org_plataforma)
+    comprobar_retry(str(rel), spec)
+
+
+def comprobar_kustomization_raiz() -> None:
+    """overlays/prod agrega el motor, projects/ y apps/, y nada que no exista.
+
+    Un kustomization que olvida `apps` deja la root-app "Synced" con todos los
+    workloads podados (prune: true en la root-app). Uno que lista un fichero
+    inexistente rompe el render entero; Kustomize lo dice, pero aquí se dice
+    con el nombre del fichero y antes.
+    """
+    raiz = RAIZ / "overlays" / "prod"
+    recursos = recursos_de(raiz / "kustomization.yaml")
+    for esperado in ("argo-cd.yaml", "projects", "apps"):
+        if esperado not in recursos:
+            error(f"overlays/prod/kustomization.yaml: falta `{esperado}` en "
+                  f"resources. La root-app podaría todo lo que cuelga de ahí.")
+    for directorio in (raiz, DIR_PROYECTOS, DIR_APPS):
+        for r in recursos_de(directorio / "kustomization.yaml"):
+            if not (directorio / r).exists():
+                error(f"{(directorio / 'kustomization.yaml').relative_to(RAIZ)}: "
+                      f"lista {r!r}, que no existe. Quita la línea o crea el "
+                      f"fichero.")
+
+
+def comprobar_waves() -> None:
+    """La wave es por kind y la fija una vez cada kustomization.
+
+    `commonAnnotations` SOBRESCRIBE lo que diga cada fichero, así que una wave
+    distinta escrita a mano en un fichero de projects/ o apps/ no surte efecto
+    y además engaña a quien la lee. Se exige la de su directorio o ninguna.
+    """
+    for directorio, wave in ((DIR_PROYECTOS, WAVE_PROYECTOS), (DIR_APPS, WAVE_APPS)):
+        kust = directorio / "kustomization.yaml"
+        comun = str((cargar(kust).get("commonAnnotations") or {}).get(
+            "argocd.argoproj.io/sync-wave"))
+        if comun != wave:
+            error(f"{kust.relative_to(RAIZ)}: commonAnnotations sync-wave es "
+                  f"{comun!r}; debe ser {wave!r}. Motor -2, AppProjects 0, "
+                  f"Applications 1: una Application antes que su proyecto queda "
+                  f"en error permanente.")
+        for ruta in ficheros_yaml(directorio):
+            propia = ((cargar(ruta).get("metadata") or {}).get("annotations") or {}
+                      ).get("argocd.argoproj.io/sync-wave")
+            if propia is not None and str(propia) != wave:
+                error(f"{ruta.relative_to(RAIZ)}: sync-wave {propia!r} en el "
+                      f"fichero, pero el kustomization la sobrescribe con "
+                      f"{wave!r}. Quita la anotación: no surte efecto.")
+
+
+# ---------------------------------------------------------------------------
+# config/argo-cd/values.yaml
+# ---------------------------------------------------------------------------
+
+def comprobar_valores_del_motor() -> None:
+    """Endurecimiento mínimo de Argo CD que no debe perderse en un refactor."""
+    rel = VALORES_MOTOR.relative_to(RAIZ)
+    valores = cargar(VALORES_MOTOR)
+
+    crds = valores.get("crds") or {}
+    if crds.get("keep") is not True:
+        error(f"{rel}: crds.keep debe ser true. Si los CRDs se borran, el "
+              f"apiserver borra con ellos TODAS las Application y AppProject.")
+    opciones = {o.strip() for o in str((crds.get("annotations") or {}).get(
+        "argocd.argoproj.io/sync-options", "")).split(",") if o.strip()}
+    faltan = {"Prune=false", "Delete=false"} - opciones
+    if faltan:
+        error(f"{rel}: crds.annotations sync-options sin "
+              f"{', '.join(sorted(faltan))}. Argo CD no debe podar ni borrar "
+              f"sus propios CRDs.")
+
+    configs = valores.get("configs") or {}
+    rbac = configs.get("rbac") or {}
+    if rbac.get("policy.default", None) != "":
+        error(f"{rel}: configs.rbac.policy.default es "
+              f"{rbac.get('policy.default')!r}; debe ser '' (vacío). Lo que se "
+              f"pone ahí lo hereda todo usuario autenticado y no se recorta con "
+              f"`deny`.")
+    if str((configs.get("cm") or {}).get("exec.enabled", "false")).lower() != "false":
+        error(f"{rel}: configs.cm.exec.enabled debe ser false. Una terminal en "
+              f"los pods desde la UI salta todo el modelo de PR.")
+
+    for comp in COMPONENTES_CON_RECURSOS:
+        recursos = ((valores.get(comp) or {}).get("resources")) or {}
+        for tipo in ("requests", "limits"):
+            bloque = recursos.get(tipo) or {}
+            faltan = [k for k in ("cpu", "memory") if not bloque.get(k)]
+            if faltan:
+                error(f"{rel}: {comp}.resources.{tipo} sin "
+                      f"{', '.join(faltan)}. Todo componente del motor declara "
+                      f"requests y limits de cpu y memoria.")
+
 
 def main() -> int:
+    org_plataforma = organizacion(repo_de_plataforma())
+
     comprobar_version_del_chart()
     comprobar_repo_de_plataforma()
     comprobar_marcadores_de_plantilla()
+    comprobar_kustomization_raiz()
+    comprobar_waves()
+    comprobar_motor(org_plataforma)
+    comprobar_root_app(org_plataforma)
+    comprobar_valores_del_motor()
 
     recursos_proyectos = recursos_de(DIR_PROYECTOS / "kustomization.yaml")
     recursos_apps = recursos_de(DIR_APPS / "kustomization.yaml")
@@ -285,9 +633,16 @@ def main() -> int:
         if not casa:
             error(f"{rel}: destino {servidor}/{ns} no está en destinations de "
                   f"overlays/prod/projects/{proyecto}.yaml ({destinos}).")
-        if any(d.get("namespace") == "*" for d in destinos):
-            error(f"overlays/prod/projects/{proyecto}.yaml: destinations con comodín '*'. "
-                  f"Un workload debe estar confinado a un namespace exacto.")
+        # Comodín en CUALQUIER posición y en cualquiera de los dos campos:
+        # `wiki-*` es tan abierto como `*` en cuanto alguien crea `wiki-otro`,
+        # y un `server: '*'` confina el namespace pero no el clúster.
+        for d in destinos:
+            for campo in ("namespace", "server"):
+                if "*" in str(d.get(campo, "")):
+                    error(f"overlays/prod/projects/{proyecto}.yaml: destinations "
+                          f"con comodín en {campo} ({d.get(campo)!r}). Un "
+                          f"workload se confina a un namespace y un servidor "
+                          f"exactos; escribe los dos sin '*'.")
         if servidor != SERVIDOR_ESPERADO:
             error(f"{rel}: destination.server es {servidor!r}; se esperaba "
                   f"{SERVIDOR_ESPERADO!r} mientras haya un solo clúster.")
@@ -298,6 +653,9 @@ def main() -> int:
         if "CreateNamespace=true" not in opciones:
             error(f"{rel}: falta CreateNamespace=true en syncOptions. Sin él "
                   f"el namespace no se crea y el repo no puede declararlo.")
+        comprobar_namespace_gestionado(str(rel), spec, es_workload=True)
+        comprobar_retry(str(rel), spec)
+        comprobar_revisiones(str(rel), spec, org_plataforma)
 
         # Un workload solo puede crear un recurso cluster-scoped: Namespace,
         # y porque `CreateNamespace=true` lo exige (el primer sync falla sin
