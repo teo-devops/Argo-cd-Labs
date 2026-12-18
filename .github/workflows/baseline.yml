@@ -1,0 +1,21 @@
+# baseline.yml: controles comunes de teo-devops (gitleaks, términos privados,
+# actionlint, actions por SHA, shellcheck, yamllint). Definición en
+# https://github.com/teo-devops/.github
+name: baseline
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baseline-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  baseline:
+    uses: teo-devops/.github/.github/workflows/baseline.yml@47dc5dbf2beb5576c3795311f2c881864b4bc1dc # main
+    secrets: inherit

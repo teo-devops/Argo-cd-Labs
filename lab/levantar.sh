@@ -80,8 +80,8 @@ paso() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 # No hay una condición fiable que esperar: se reintenta el apply, que es la
 # única señal que de verdad dice si el webhook está operativo.
 aplicar() {
-  local fichero="$1" i
-  for i in $(seq 1 40); do
+  local fichero="$1"
+  for _ in $(seq 1 40); do
     kubectl apply -f "${fichero}" >/dev/null 2>&1 && return 0
     sleep 3
   done
